@@ -30,15 +30,19 @@ Auth notes:
 """
 
 import os
+import sys
 import json
 import argparse
 import time
-import subprocess
 from datetime import datetime, timedelta
 
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from dotenv import load_dotenv
+
+import analysis
+import llm
+import llm
 
 load_dotenv()
 
@@ -110,6 +114,69 @@ def get_admob_service():
         client_secret=client_secret,
     )
     return build("admob", "v1", credentials=credentials)
+
+
+# Auth failure markers from Google's OAuth endpoint and the API itself.
+AUTH_ERROR_HINTS = ("invalid_grant", "invalid_client", "invalid_request",
+                    "unauthorized", "token has been expired or revoked",
+                    "401", "403", "expired")
+
+
+def admob_configured():
+    """(configured, reason) — do we even have credentials to try?"""
+    token = os.getenv("ADMOB_REFRESH_TOKEN")
+    client_id = os.getenv("ADMOB_CLIENT_ID")
+    client_secret = os.getenv("ADMOB_CLIENT_SECRET")
+    creds_file = os.getenv("ADMOB_CLIENT_CREDENTIALS")
+    if creds_file and os.path.exists(creds_file):
+        try:
+            with open(creds_file) as f:
+                oauth = json.load(f)
+            oauth = oauth.get("installed") or oauth.get("web") or {}
+            client_id = client_id or oauth.get("client_id")
+            client_secret = client_secret or oauth.get("client_secret")
+        except (OSError, json.JSONDecodeError):
+            pass
+    missing = [name for name, value in (
+        ("ADMOB_REFRESH_TOKEN", token),
+        ("ADMOB_CLIENT_ID/ADMOB_CLIENT_CREDENTIALS", client_id),
+        ("ADMOB_CLIENT_SECRET", client_secret),
+    ) if not value]
+    if missing:
+        return False, "missing " + ", ".join(missing)
+    return True, "credentials present"
+
+
+def is_auth_error(exc):
+    text = str(exc).lower()
+    return any(hint in text for hint in AUTH_ERROR_HINTS)
+
+
+def check_auth():
+    """Exit-code contract used by the shell helpers.
+
+    0 = usable, 3 = credentials rejected (re-auth needed), 4 = not configured,
+    1 = any other failure (network, API disabled, no account, ...).
+    """
+    configured, reason = admob_configured()
+    if not configured:
+        print(f"AdMob not configured ({reason})")
+        return 4
+    try:
+        service = get_admob_service()
+        accounts = list_accounts(service)
+    except Exception as exc:  # noqa: BLE001 - classified below
+        if is_auth_error(exc):
+            print(f"AdMob credentials rejected: {str(exc)[:200]}")
+            return 3
+        print(f"AdMob check failed: {str(exc)[:200]}")
+        return 1
+    if not accounts:
+        print("AdMob credentials work but no account is visible for this Google Account")
+        return 1
+    ids = [a.get("publisherId") for a in accounts]
+    print(f"AdMob credentials OK ({len(accounts)} account(s): {', '.join(filter(None, ids))})")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -311,36 +378,21 @@ def finalize_app_totals(app_totals):
 # ---------------------------------------------------------------------------
 # LLM report generation
 # ---------------------------------------------------------------------------
-def call_gemini(prompt):
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY not found in environment")
-    import google.generativeai as genai
+def call_gemini(prompt, model=None, provider=None):
+    """Provider-agnostic entry point (old name kept for compatibility).
 
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"))
-    response = model.generate_content(prompt)
-    return response.text
+    The backend is whatever llm.resolve_provider() picks: Gemini, DeepSeek, any
+    OpenAI-compatible endpoint, or a local CLI.
+    """
+    return llm.call(prompt, model=model, provider=provider)
 
 
 def call_local_llm(prompt):
-    local_command = os.getenv("LOCAL_LLM_COMMAND")
-    if not local_command:
-        raise ValueError("LOCAL_LLM_COMMAND not found in environment")
-    process = subprocess.Popen(
-        local_command.split(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    stdout, stderr = process.communicate(input=prompt)
-    if process.returncode != 0:
-        raise RuntimeError(f"Local LLM failed ({process.returncode}): {stderr}")
-    return stdout
+    return llm.call_local_llm(prompt)
 
 
 def format_app_data_for_prompt(pkg, app_data, period, currency):
+    """Kept for people importing this module; the report now uses computed facts."""
     parts = []
     for unit_id, ud in sorted(app_data["ad_units"].items()):
         parts.append(f"### Ad unit {unit_id} ({ud['ad_format']})")
@@ -370,48 +422,148 @@ def format_app_data_for_prompt(pkg, app_data, period, currency):
     return "\n".join(parts)
 
 
-def build_prompt(pkg, app_data, period, currency):
-    formatted = format_app_data_for_prompt(pkg, app_data, period, currency)
-    app_totals = app_data["totals"]
-    return f"""You are a mobile monetization analyst for Google AdMob. Analyze the ad performance data for app '{pkg}' for the period {period['start']} to {period['end']}. All money values are in {currency}. CTR, match rate and show rate are ratios where 1.0 equals 100%.
+ADMOB_PROMPT = """You are a mobile monetization analyst. Analyze AdMob performance for the Android app
+`{pkg}` over {start} to {end} (all money in {currency}).
 
-App-level totals: {app_totals['ad_requests']} ad requests, {app_totals['impressions']} impressions, {app_totals['clicks']} clicks, CTR {app_totals['ctr']:.4f}, match rate {app_totals['match_rate']:.4f}, eCPM {app_totals['ecpm']:.2f} {currency}, total earnings {app_totals['estimated_earnings']:.2f} {currency}.
+{facts}
 
-Data per ad unit:
-{formatted}
+{rules}
 
-Write a Markdown report that includes:
-1. Overall monetization summary (total earnings, impressions, clicks, CTR, eCPM, match rate).
-2. Day-to-day variations: notable spikes or drops and likely causes.
-3. Per-ad-unit comparison: which ad units drive revenue, which underperform (low CTR, low eCPM, low match rate, low show rate, etc.).
-4. Actionable recommendations for improving revenue and user experience.
+OUTPUT CONTRACT — Markdown, in this order (omit a section only when its data is missing):
 
-Keep it concise but informative. Output in Markdown.
+## TL;DR
+3 bullets max, each with a number and a direction.
+
+## Revenue drivers
+Decompose earnings into impressions x eCPM and state which side moved and why it matters. Use the
+weekly rollup table, not raw days.
+
+## Format & ad-unit breakdown
+Which formats/units earn, which underperform (low match/show rate, low eCPM, dead units).
+
+## Engagement read-through
+Ad request volume is a session-volume proxy. Say what it implies about usage, and flag that real
+installs/retention need Play Console exports.
+
+## Actions
+At most 5 items ordered by expected impact, each with the number that motivates it and how to
+measure the result next week.
+
+## Data quality & caveats
+Short bullets (rounding, short windows, low volumes, missing sources).
+
+Hard ceiling ~600 words. Never invent a number that is not in the facts or tables.
 """
 
 
-def generate_reports_from_json(json_path, data, use_local):
-    pub = data["publisher_id"]
+def build_prompt(pkg, app_data, period, currency, active_users=None):
+    facts, notes, tables = analysis.admob_facts(app_data, period, active_users=active_users)
+    block = ["FACTS (computed — quote these, do not recompute):"]
+    block += [f"- {f}" for f in facts]
+    if notes:
+        block.append("")
+        block.append("DATA-QUALITY NOTES:")
+        block += [f"- {n}" for n in notes]
+    for title, table in tables:
+        block += ["", f"{title}:", table]
+    totals = app_data.get("totals") or {}
+    block.append("")
+    block.append(
+        "Period totals: "
+        f"{totals.get('ad_requests', 0):,.0f} requests, {totals.get('impressions', 0):,.0f} impressions, "
+        f"{totals.get('clicks', 0):,.0f} clicks, CTR {totals.get('ctr', 0):.4f}, "
+        f"match rate {totals.get('match_rate', 0):.4f}, eCPM {totals.get('ecpm', 0):,.2f} {currency}, "
+        f"earnings {totals.get('estimated_earnings', 0):,.2f} {currency}."
+    )
+    rules = (
+        "RULES: trend statements must come from the FACTS direction labels; earnings = impressions x "
+        "eCPM so always name the moving side; a unit with 0 impressions is dead weight, say so; "
+        "do not call day-to-day swings a trend."
+    )
+    return ADMOB_PROMPT.format(
+        pkg=pkg,
+        start=period.get("start"),
+        end=period.get("end"),
+        currency=currency,
+        facts="\n".join(block),
+        rules=rules,
+    )
+
+
+def load_active_users(vitals_file):
+    """{pkg: {date: distinctUsers}} from a vitals JSON, for per-user metrics."""
+    if not vitals_file:
+        return {}
+    try:
+        with open(vitals_file) as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        print(f"  Warning: could not read vitals file {vitals_file}; skipping per-user metrics.")
+        return {}
+    out = {}
+    for pkg, app in data.items():
+        metrics = app.get("metrics") or {}
+        for set_name in ("crashRate", "anrRate"):
+            s = analysis.series(metrics.get(set_name), "distinctUsers")
+            if s:
+                out[pkg] = s
+                break
+    return out
+
+
+def generate_reports_from_json(json_path, data, use_local, vitals_file=None, model=None,
+                               provider=None):
     period = data["period"]
     currency = data.get("currency", DEFAULT_CURRENCY)
+    active_by_pkg = load_active_users(vitals_file)
+    delay = llm.call_delay()
+    first = True
     for pkg, app_data in data["apps"].items():
         print(f"Generating AdMob report for {pkg}...")
-        prompt = build_prompt(pkg, app_data, period, currency)
-        report = call_local_llm(prompt) if use_local else call_gemini(prompt)
+        prompt = build_prompt(pkg, app_data, period, currency, active_users=active_by_pkg.get(pkg))
+        report = (call_local_llm(prompt) if use_local
+                  else call_gemini(prompt, model, provider))
         if not report:
             raise ValueError(f"Failed to generate report for {pkg}")
         out_path = json_path.replace(".json", f"_{pkg.replace('.', '_')}.md")
         with open(out_path, "w") as f:
             f.write(report)
         print(f"Report saved to {out_path}")
+        if not first and delay:
+            time.sleep(delay)
+        first = False
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def generate_network_report_chunked(service, pub_id, start, end, currency, ad_unit_ids=None):
+    """Fetch a date range of any length by splitting it into API-sized chunks.
+
+    The AdMob report API rejects ranges longer than MAX_REPORT_DAYS, which used to
+    cap the whole tool at 31 days — far too short to see a trend. We now loop.
+    """
+    records = []
+    cursor_end = end
+    remaining = (end - start).days + 1
+    while remaining > 0:
+        chunk = min(MAX_REPORT_DAYS, remaining)
+        chunk_start = cursor_end - timedelta(days=chunk - 1)
+        print(f"Fetching network report for {chunk_start} to {cursor_end}...")
+        resp = generate_network_report(service, pub_id, chunk_start, cursor_end, currency, ad_unit_ids)
+        _header, rows, _footer = parse_report_response(resp)
+        chunk_records = parse_report_rows(rows)
+        print(f"  chunk returned {len(chunk_records)} row(s).")
+        records.extend(chunk_records)
+        cursor_end = chunk_start - timedelta(days=1)
+        remaining -= chunk
+    return records
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fetch AdMob data and generate AI reports.")
-    parser.add_argument("--days", type=int, default=7, help="Report period in days (max 31)")
+    parser.add_argument("--days", type=int, default=7,
+                        help=f"Report period in days (longer ranges are fetched in <= {MAX_REPORT_DAYS}-day chunks; use >=14 for trends)")
     parser.add_argument("--account", type=str, default=None,
                         help="AdMob publisher ID (pub-...) override. Defaults to ADMOB_PUBLISHER_ID env or auto-discovery")
     parser.add_argument("--packages", type=str, default=None,
@@ -424,13 +576,27 @@ def main():
     parser.add_argument("--fetch-only", action="store_true", help="Fetch data and save JSON, skip LLM report")
     parser.add_argument("--file", type=str, default=None, help="Generate LLM report from an existing admob_*.json file")
     parser.add_argument("--local", action="store_true", help="Use local LLM instead of Gemini")
+    parser.add_argument("--model", type=str, default=None,
+                        help="Model name override (default: whatever the configured provider uses)")
+    parser.add_argument("--provider", type=str, default=None,
+                        help="Force an LLM backend: gemini | deepseek | openai | local")
+    parser.add_argument("--check-auth", action="store_true",
+                        help="Only verify AdMob credentials. Exit 0=usable, 3=re-auth needed, "
+                             "4=not configured, 1=other failure")
+    parser.add_argument("--vitals-file", type=str, default=None,
+                        help="Vitals JSON to derive active users and report per-user metrics (e.g. ad requests per DAU)")
     args = parser.parse_args()
+
+    # ---- Mode: auth preflight (used by the shell helpers) ----
+    if args.check_auth:
+        return check_auth()
 
     # ---- Mode: generate reports from an existing JSON file ----
     if args.file:
         with open(args.file) as f:
             data = json.load(f)
-        generate_reports_from_json(args.file, data, args.local)
+        generate_reports_from_json(args.file, data, args.local, args.vitals_file,
+                                   args.model, args.provider)
         return
 
     # ---- Mode: fetch ----
@@ -503,20 +669,12 @@ def main():
     # ---- Date range ----
     if args.days < 1:
         raise ValueError("--days must be >= 1")
-    if args.days > MAX_REPORT_DAYS:
-        raise ValueError(
-            f"--days max is {MAX_REPORT_DAYS} for a single AdMob report request. "
-            "Run in chunks for longer periods."
-        )
     end = datetime.utcnow().date() - timedelta(days=1)
     start = end - timedelta(days=args.days - 1)
 
-    # ---- Fetch report ----
-    print(f"Fetching network report for {start} to {end}...")
-    resp = generate_network_report(service, pub_id, start, end, args.currency, target_ad_unit_ids)
-    _header, rows, _footer = parse_report_response(resp)
-    records = parse_report_rows(rows)
-    print(f"Report returned {len(records)} row(s).")
+    # ---- Fetch report (chunked when the range exceeds the API limit) ----
+    records = generate_network_report_chunked(service, pub_id, start, end, args.currency, target_ad_unit_ids)
+    print(f"Report returned {len(records)} row(s) in total.")
 
     # ---- Build per-app / per-ad-unit structure ----
     apps_out = {}
@@ -605,10 +763,11 @@ def main():
     if not args.fetch_only:
         if not apps_out:
             raise ValueError("No app data to report on. Check --packages / --ad-units-config / --discover.")
-        generate_reports_from_json(json_path, out, args.local)
+        generate_reports_from_json(json_path, out, args.local, args.vitals_file,
+                                   args.model, args.provider)
     else:
         print("--fetch-only set: skipping LLM report.")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

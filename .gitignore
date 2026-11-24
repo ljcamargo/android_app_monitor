@@ -1,5 +1,7 @@
 service_account.json
 .env
+.env.bak
+.env.*.bak
 *.pyc
 __pycache__/
 data

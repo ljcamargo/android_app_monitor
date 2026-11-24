@@ -1,17 +1,35 @@
 # Google Play Vitals Monitor & LLM Reporter
 
-**Turn Google Play Vitals into actionable insights — automatically.**
+**Turn Google Play data into decisions — trends, engagement, monetization, and only then stability.**
 
-This tool pulls your apps' stability and performance data (ANRs, crashes, slow starts, background wakelocks) plus the latest user reviews from the Google Play APIs, then uses an LLM (Google Gemini, or any local model) to write a plain-language report with trends and concrete recommendations — no dashboard digging required.
+This tool pulls your apps' Play vitals (ANRs, crashes, slow starts, memory, LMK, background
+wakelocks), your AdMob revenue data, your Play Console install/uninstall/rating/store metrics and the
+latest user reviews, then uses an LLM (Gemini, DeepSeek, or any OpenAI-compatible/local model) to write a plain-language
+report with **computed trends** and concrete recommendations — no dashboard digging required.
+
+The important design choice: **the model never does the arithmetic.** `analysis.py` computes the
+trends (direction, % change, R², spikes, weekly rollups, cross-source correlations) and the LLM only
+writes prose about numbers that are already correct. That is what stops these reports from being a
+restatement of a table ("crash rate was 0.00% on Monday, 0.00% on Tuesday...") and what makes weak
+signals — like a 12% decline in sessions while stability stays perfect — actually visible.
 
 ## ✨ Highlights
 
-- 📊 **One command, full summary** — a single `./weekly_report.sh` fetches all the data and produces an AI-written Markdown report per app.
-- 🧠 **Vitals + user reviews in one report** — the AI correlates crash spikes with what users are actually complaining about.
-- 💰 **AdMob monetization monitoring** — a standalone script tracks impressions, clicks, earnings, eCPM and fill rates per ad unit, with its own AI report (user-OAuth based).
-- 🔀 **Flexible timeframes** — daily, weekly, or custom windows; reviews can be fetched as "latest N" or time-bounded.
+- 📈 **Real trend detection, not table narration** — every metric gets a direction, a percentage
+  change, an R² and a weekly line, computed deterministically before the LLM sees it.
+- 🧩 **Multi-source reports** — vitals + AdMob + Play Console engagement + reviews are joined per app
+  and period, so "earnings fell because eCPM fell, not because users left" becomes sayable.
+- 🙈 **Zero-metric fatigue handled** — metrics that stayed at zero are collapsed into one line
+  instead of a paragraph each, leaving room for engagement and revenue.
+- 🌱 **Engagement signals** — active users (and the caveat that Play rounds them), launches, launch
+  penetration, install/uninstall trend, ratings, store conversion, install-to-active-user ratio.
+- 💰 **AdMob monetization** — impressions, clicks, earnings, eCPM, match/show rates, revenue
+  decomposition, plus ad requests as a session-volume proxy (user-OAuth based).
+- 🚦 **Polite by default** — every LLM call has a timeout, bounded retries with backoff, and pacing
+  between calls, so a slow API cannot freeze your terminal.
 - 🔒 **No secrets stored** — credentials live in your local `.env`; nothing is committed.
-- 🧩 **Extensible** — designed so new data sources (ratings, subscriptions, etc.) can be added cleanly.
+- 🧩 **Extensible** — a new data source only needs to produce daily series; the trend engine and the
+  prompt contract do the rest.
 
 ## 🚀 Quick demo
 
@@ -21,20 +39,19 @@ Once configured (see [Setup Guide](#setup-guide)), a single run gives you everyt
 ./weekly_report.sh --reviews
 ```
 
-That one command: fetches 7 days of vitals + the latest user reviews for every app in your account, then generates a report like this per app:
+That one command fetches **28 days** of vitals (a shorter window cannot separate a trend from weekly
+noise), pulls reviews, attaches any AdMob and Play Console export it finds, and writes one report per
+app that looks like this:
 
 ```markdown
-# App Vitals & User Review Report: `com.example.app`
+## TL;DR
+- Earnings −31.5% vs the first half of the period, driven by eCPM (−23.7%), not by traffic.
+- Ad requests (session proxy) −10.7%, R²=0.53 — the user base is quietly shrinking while
+  active-user counts stay flat, because Play rounds them to multiples of 10.
+- Stability is not the story: crash/ANR rates stayed at ~0%.
 
-- Crash rate: 0% across the whole period ✅
-- ANR spikes on Aug 4–5 (0.01%–0.0115%) — single-user, persistent issue
-- Cold start 3%–8% — main optimization opportunity
-- User feedback: "too many ads" (1★) posted same day as an ANR spike → ad-loading may be blocking startup
-
-**Top recommendations:**
-1. Move non-critical init tasks off the main thread
-2. Delay ad loading until after first frame
-3. Investigate ANR correlation with launch sequence
+## Engagement & Growth ... ## Monetization ... ## Stability & Performance ...
+## What Changed & When ... ## Actions ... ## Data Quality & Caveats
 ```
 
 Full sample output: [`examples/example_report.md`](examples/example_report.md) · Data structure: [`examples/example_data.json`](examples/example_data.json)
@@ -44,6 +61,7 @@ Full sample output: [`examples/example_report.md`](examples/example_report.md) �
 ## Table of Contents
 
 - [How It Works](#how-it-works)
+- [Trend Detection & Report Contract](#trend-detection--report-contract)
 - [Prerequisites](#prerequisites)
 - [Setup Guide](#setup-guide)
   - [1. Google Cloud Project & Service Account](#1-google-cloud-project--service-account)
@@ -51,18 +69,22 @@ Full sample output: [`examples/example_report.md`](examples/example_report.md) �
   - [3. Environment Variables](#3-environment-variables)
   - [4. Install Dependencies](#4-install-dependencies)
 - [Usage](#usage)
-  - [Quick Start](#quick-start)
+  - [Quick Start — one command, everything](#quick-start--one-command-everything)
+  - [Weekly cadence, multi-week window](#weekly-cadence-multi-week-window)
   - [Custom Time Ranges](#custom-time-ranges)
   - [Including User Reviews](#including-user-reviews)
   - [Reviews Only (skip vitals entirely)](#reviews-only-skip-vitals-entirely)
-  - [Using a Local LLM](#using-a-local-llm)
+  - [Combining Sources & Retrying One App](#combining-sources--retrying-one-app)
+  - [Choosing the LLM backend](#choosing-the-llm-backend)
   - [Manual Invocation](#manual-invocation)
 - [Examples](#examples)
 - [User Reviews Feature (Optional)](#user-reviews-feature-optional)
 - [AdMob Monitoring (Optional)](#admob-monitoring-optional)
   - [AdMob OAuth Setup](#admob-oauth-setup)
   - [AdMob Usage](#admob-usage)
+  - [Automatic re-authorisation (the weekly-expiry problem)](#automatic-re-authorisation-the-weekly-expiry-problem)
   - [AdMob Ad Units Configuration](#admob-ad-units-configuration)
+- [Engagement Data: Installs, Uninstalls, Ratings, Store (Optional)](#engagement-data-installs-uninstalls-ratings-store-optional)
 - [Output](#output)
 - [Architecture & Extending](#architecture--extending)
   - [Current Structure](#current-structure)
@@ -74,35 +96,87 @@ Full sample output: [`examples/example_report.md`](examples/example_report.md) �
 
 ## How It Works
 
-The system is composed of two independent scripts orchestrated by a shell helper:
+```
+   Play Developer Reporting API ─┐
+   AdMob API (user OAuth) ───────┤     ┌───────────────┐   ┌─────────────┐   ┌────────────────────┐
+   Play Console GCS exports ─────┼────▶│  fetch_*.py   │──▶│ analysis.py │──▶│ generate_report.py │
+   Android Publisher (reviews) ──┘     │ data/*.json   │   │ facts+trends│   │  (LLM prose only)  │
+                                       └───────────────┘   └─────────────┘   └─────────┬──────────┘
+                                                                                       ▼
+                                                                          data/*_<app>.md per app
+```
 
-1. **`fetch_data.py`** — Queries the [Google Play Developer Reporting API](https://developers.google.com/play/developer/reporting/overview) for each of your apps and stores the raw metrics in a JSON file under `data/`.
+1. **`fetch_data.py`** — Play vitals per app: ANR/crash/slow-start/LMK/wakelock/wakeup rates,
+   `userPerceived*` variants, rolling 7d/28d user-weighted rates, `distinctUsers` per cohort,
+   Google's own anomaly flags, grouped error issues (cause + affected users + version) and a release
+   timeline derived from the `versionCode` dimension.
+2. **`fetch_admob.py`** — AdMob network report. Any range: it chunks into ≤31-day API requests.
+3. **`fetch_play_console.py`** — installs, uninstalls, ratings and store-listing metrics from the Play
+   Console bulk exports (Cloud Storage bucket or a local folder of CSVs).
+4. **`analysis.py`** — turns all of the above into a compact block of computed facts.
+5. **`generate_report.py`** — attaches every source it can match to the app + period and asks the LLM
+   for a *report*, not a summary: TL;DR, Engagement & Growth, Monetization, Stability, What Changed &
+   When, Actions, Data Quality & Caveats.
 
-2. **`generate_report.py`** — Reads the latest JSON data, formats it into a prompt, and sends it to an LLM (Gemini by default) to generate a Markdown report per app.
+---
+
+## Trend Detection & Report Contract
+
+The trend engine (`analysis.py`) is deliberately boring and deterministic. For every metric it
+computes: mean/median/min/max, 2nd-half vs 1st-half change, a least-squares slope with R², weekly
+means (partial weeks dropped), weekday profile, robust spike detection (MAD z-score) and, when
+several sources exist, cross-source correlations.
+
+It then labels each series:
+
+| Label | Meaning |
+|---|---|
+| `flat at zero` | 0 on every day — collapsed into a single line in the report |
+| `insufficient data` | fewer than 7 days — no direction is claimed |
+| `isolated events` | non-zero on only a handful of days (e.g. 3 crashes in 6 weeks) — "events, not a trend" |
+| `emerging` | zero in the first half, non-zero now |
+| `rising` / `declining` | R² ≥ 0.50 and ≥ 10% change |
+| `weak rise` / `weak decline` | 0.20 ≤ R² < 0.50 and ≥ 10% change |
+| `no clear trend` | noise — the report is explicitly told **not** to describe a trend |
+
+Every fact handed to the model carries a status tag, which is the **only** thing that authorises a
+trend statement:
+
+| Tag | The model may… |
+|---|---|
+| `[UP]`, `[DOWN]` | call it rising/declining and cite the % change and R² |
+| `[WEAK-UP]`, `[WEAK-DOWN]` | call it a weak/suggestive trend, with its numbers |
+| `[FLAT-NOISE]` | say it is flat/noisy — **no** direction, **no** % |
+| `[EVENTS]` | list the individual events — **no** trend |
+| `[FLAT-ZERO]` | one sentence total for all such metrics |
+| `[NO-DATA]`, `[NEW]` | say it is unavailable / just appeared |
+
+This exists because small models cheerfully turn "the halves differ by 8% but R²=0.03" into
+"active users are declining". With tags, the failure mode flips from a confident wrong claim to a
+missing one.
+
+Three consequences worth knowing:
+
+- **Use ≥ 14 days, ideally 28–42.** A 7-day window yields `insufficient data` by design instead of a
+  fake trend. `./weekly_report.sh` defaults to 42 days for that reason.
+- **Small apps get honesty, not filler.** Play rounds user counts to 1–2 significant figures, so the
+  facts block states the rounding granularity and the report is told to treat sub-rounding movements
+  as noise. When vitals have nothing to say, the report says so in one line.
+- **The prompt is a contract, not a wish.** The output sections are fixed, zeroed metrics get one
+  sentence total, and every action must quote the number that motivates it.
+
+### Numeric grounding check
+
+After the report is written, `generate_report.py` extracts every percentage and every R² from it and
+checks whether the value was actually computed (it also accepts the ratio/percent spellings of the
+same number). If something cannot be traced back, the model gets **one** corrective rewrite that
+lists the offending numbers, and any leftovers are printed as a warning:
 
 ```
-                     ┌──────────────────────┐
-                     │ Google Play API      │
-                     │ (Developer Reporting)│
-                     └──────────┬───────────┘
-                                │ daily vitals
-                                ▼
-                     ┌──────────────────────┐
-                     │   fetch_data.py      │
-                     │ → data/vitals_*.json │
-                     └──────────┬───────────┘
-                                │ JSON data
-                                ▼
-                     ┌──────────────────────┐
-                     │  generate_report.py  │
-                     │ (Gemini / local LLM) │
-                     └──────────┬───────────┘
-                                │ .md report per app
-                                ▼
-                     ┌──────────────────────┐
-                     │ data/vitals_*_app.md │
-                     └──────────────────────┘
+Warning: these numbers in the report are not traceable to the data: 47.3%, R²=0.94
 ```
+
+Disable it with `--no-verify` (it costs one extra call only when the check fails).
 
 ---
 
@@ -114,7 +188,7 @@ Before using this tool you need:
 - **A Google Cloud project** with the Play Developer Reporting API enabled.
 - **A service account** (JSON key) with access to your Play Console data.
 - **Python 3.9+** installed.
-- **A Gemini API key** (free tier available at [aistudio.google.com](https://aistudio.google.com)) — or a local LLM like Ollama.
+- **An LLM API key** — Gemini ([free tier](https://aistudio.google.com)), DeepSeek, OpenAI, OpenRouter, Groq… — or a local model via Ollama/LM Studio. See [Choosing the LLM backend](#choosing-the-llm-backend).
 
 ---
 
@@ -187,7 +261,7 @@ Edit `.env` with your values:
 # Path to your service account JSON key file
 GOOGLE_APPLICATION_CREDENTIALS=service_account.json
 
-# Your LLM API key (Gemini)
+# Your LLM API key (Gemini; see "Choosing the LLM backend" for DeepSeek/OpenAI-compatible)
 GEMINI_API_KEY=AIzaSyYourActualKeyHere
 
 # Comma-separated list of package names to monitor (find these in Play Console)
@@ -224,81 +298,164 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+`google-cloud-storage` is only needed by `fetch_play_console.py` (engagement data); everything else
+works without it.
+
 ---
 
 ## Usage
 
-### Quick Start
+### Quick Start — one command, everything
 
 ```bash
-./weekly_report.sh
+./weekly_report.sh                        # the whole pipeline
+./weekly_report.sh --reviews              # + user reviews
 ```
 
-This runs a 7-day report: fetch data, then generate LLM summaries.
+It runs, in order:
+
+1. **AdMob auth preflight** — verifies the refresh token; if Google rejects it, the OAuth flow starts,
+   you confirm in your browser, and the new token is **written into `.env` automatically**. If that
+   cannot happen, AdMob is skipped with a warning and the run continues.
+2. **Play vitals** (`--days 42` = 6 weeks by default, optional `--reviews`).
+3. **Play Console engagement** exports (installs, installed base, ratings, store) if
+   `PLAY_CONSOLE_BUCKET` is set.
+4. **AdMob** (`--admob-days 56` = 8 weeks by default, fetched in ≤31-day chunks).
+5. **One report per app**, joining every source that covers the period.
+
+### Weekly cadence, multi-week window
+
+Run it **once a week**, but fetch **more than a week**. A 7-day window has no trend to detect — every
+metric comes back as `insufficient data`, which is exactly the failure mode this tool used to have.
+
+| Default | Why |
+|---|---|
+| `--days 42` (vitals + engagement) | 6 weeks ≈ 6 week-over-week points: enough for R² to mean something |
+| `--admob-days 56` (AdMob) | AdMob numbers are exact (no rounding), so 8 weeks give a much cleaner eCPM/requests fit. Costs 2 API calls instead of 1. |
+
+Each run overwrites nothing: it writes a new timestamped JSON + reports. Move old files to
+`data/archive/` whenever you like (a tidy `data/` also keeps source auto-detection unambiguous).
 
 ### Custom Time Ranges
 
 ```bash
-./run_reports.sh 14   # Last 14 days
-./run_reports.sh 30   # Last 30 days
-./run_reports.sh 1    # Last 1 day (latest available)
+./weekly_report.sh --days 14              # 2 weeks  — minimum for a directional read
+./weekly_report.sh --days 28              # 4 weeks
+./weekly_report.sh                        # 6 weeks (default)
+./weekly_report.sh --days 90              # 3 months — release-over-release comparison
+./weekly_report.sh --days 42 --admob-days 31   # shorter AdMob window
 ```
+
+Component helpers, if you only want one part:
+
+```bash
+./vitals_report.sh --days 42 [--reviews]  # Play vitals + engagement only (what used to be run_reports.sh)
+./admob_report.sh --days 56 [--reauth]    # AdMob only, self-healing auth (what used to be run_admob.sh)
+```
+
+`run_reports.sh` and `run_admob.sh` still work as deprecated aliases that forward to those two.
 
 ### Including User Reviews
 
 ```bash
-./weekly_report.sh --reviews        # 7-day vitals + 7-day reviews (default)
-./run_reports.sh 14 --reviews       # 14-day vitals + 14-day reviews
-./run_reports.sh 7 --reviews-count 20  # 20 latest reviews per app, no time filter
-./run_reports.sh 7 --reviews --reviews-days 30  # 7-day vitals + 30-day reviews
+./weekly_report.sh --reviews                     # reviews over the same window as vitals
+./weekly_report.sh --reviews-count 20            # 20 latest reviews per app, no time filter
+./weekly_report.sh --days 42 --reviews-days 60   # 6-week vitals + 60-day reviews
 ```
 
-By default, when `--reviews` is used with vitals, reviews are filtered to the **same timeframe** as vitals (`--days`). Use `--reviews-days` to set an independent timeframe. Set `--reviews-days 0` to fetch the latest N reviews without time filtering.
+When `--reviews` is used with vitals, reviews default to the **same timeframe** as vitals. Use
+`--reviews-days` for an independent window; `--reviews-days 0` fetches the latest N without filtering.
 
 ### Reviews Only (skip vitals entirely)
 
 ```bash
-./run_reports.sh --reviews-only                # Latest 50 reviews, no time filter
-./run_reports.sh --reviews-only --reviews-days 7  # Reviews from last 7 days only
+./vitals_report.sh --reviews-only                   # latest 50 reviews, no time filter
+./vitals_report.sh --reviews-only --reviews-days 7  # reviews from the last 7 days only
 
 # Or directly, with more control:
 python3 fetch_data.py --reviews-only --reviews-count 30 --reviews-days 14
 python3 generate_report.py
 ```
 
-When run in `--reviews-only` mode, the script only queries the Android Publisher API for user reviews, ignoring vitals entirely. The resulting data file is named `reviews_TIMESTAMP.json` instead of `vitals_TIMESTAMP.json`. The LLM report will contain a dedicated **User Reviews Summary** section.
+In `--reviews-only` mode only the Android Publisher API is queried. The data file is named
+`reviews_TIMESTAMP.json`, and the report gets a dedicated **User Reviews Summary** section.
 
-### Using a Local LLM
+### Combining Sources & Retrying One App
 
-If you prefer a local model (e.g., via Ollama), set the `LOCAL_LLM_COMMAND` in `.env`:
+`generate_report.py` auto-detects the AdMob (`data/admob_*.json`) and Play Console engagement
+(`data/engagement_*.json`) files whose period best overlaps the vitals file — one report per app, all
+sources joined. Override or disable that when you need to:
+
+```bash
+python3 generate_report.py --no-admob                  # vitals (+engagement) only
+python3 generate_report.py --admob-file data/admob_<timestamp>.json
+python3 generate_report.py --engagement-file data/engagement_<timestamp>.json
+python3 generate_report.py --only org.example.app      # (re)generate a single app
+python3 generate_report.py --skip org.example.app1,org.example.app2
+python3 generate_report.py --prompt-only               # dump the prompt, no API call
+python3 generate_report.py --full-daily                # also send the raw daily table
+python3 generate_report.py --no-verify                 # skip the numeric grounding check
+python3 generate_report.py --model deepseek-v4-pro     # override the model
+python3 generate_report.py --provider gemini           # force a backend for this run
+```
+
+`--prompt-only` is the cheapest way to inspect what the model sees when a report feels off.
+
+### Choosing the LLM backend
+
+Nothing in the code is Gemini-specific: `llm.py` resolves a provider from `.env` and every script
+goes through it. Pick **one** of the options below.
 
 ```ini
+# (a) Google Gemini
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-3.1-flash-lite
+
+# (b) DeepSeek (OpenAI-compatible API)
+DEEPSEEK_API_KEY=...
+DEEPSEEK_MODEL=deepseek-flash        # DeepSeek-V4.1-Flash; deepseek-v4-pro is the stronger one
+LLM_REASONING_EFFORT=low             # low | high | max (reasoning models: keep it low for reports)
+
+# (c) ANY OpenAI-compatible endpoint — OpenAI, OpenRouter, Groq, Mistral, Together,
+#     vLLM, llama.cpp server, LM Studio, or Ollama's OpenAI-compatible API
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=sk-...
+LLM_MODEL=gpt-4o-mini
+
+# (d) A local CLI (original behaviour)
 LOCAL_LLM_COMMAND="ollama run llama3"
 ```
 
-Then run:
+Auto-detection order when `LLM_PROVIDER` is unset:
+`DEEPSEEK_API_KEY` → `GEMINI_API_KEY` → `LLM_BASE_URL` → `LOCAL_LLM_COMMAND`.
+Override per run with `--provider gemini|deepseek|openai|local`, per model with `--model`, and see
+what would be used with:
 
 ```bash
-python3 generate_report.py --local
+python3 -c "import llm; print(llm.describe())"     # e.g. "deepseek / deepseek-flash"
+python3 -c "import llm; print(llm.list_models())"  # valid model names from the provider
 ```
+
+Practical notes:
+
+- **Reasoning models** (DeepSeek V4.x, o-series, R1) can burn the whole output budget thinking and
+  return the monologue instead of the report. `llm.py` detects that and retries once with double the
+  budget, but `LLM_REASONING_EFFORT=low` is the reliable setting for report writing.
+- Any provider that fails with 429/5xx/timeout is retried with exponential backoff
+  (`LLM_MAX_RETRIES`, `LLM_RETRY_DELAY`), and `LLM_CALL_DELAY` spaces out the per-app calls.
+- With `--local` the report is produced by `LOCAL_LLM_COMMAND` instead of the HTTP provider.
 
 ### Manual Invocation
 
-Fetch data only:
-
 ```bash
-python3 fetch_data.py --days 7
+python3 fetch_data.py --days 28        # vitals (add --fast to skip optional metric sets)
+python3 fetch_data.py --refresh-discovery  # live API description (enables memory metric sets)
+python3 generate_report.py             # latest data file
+python3 generate_report.py --file data/vitals_<timestamp>.json
 ```
 
-Generate reports from an existing data file:
-
-```bash
-# Use the latest data file
-python3 generate_report.py
-
-# Use a specific data file
-python3 generate_report.py --file data/vitals_20260511_164757.json
-```
+---
 
 ---
 
@@ -308,7 +465,7 @@ Sanitized example outputs are provided in the [`examples/`](examples/) directory
 
 | File | Description |
 |---|---|
-| [`examples/example_report.md`](examples/example_report.md) | A sample AI-generated report (vitals + user reviews) with app names and user identities redacted |
+| [`examples/example_report.md`](examples/example_report.md) | A sample AI-generated report (vitals + user reviews) with app names and user identities redacted. *Recorded before the multi-source format*; current reports add Engagement & Growth, Monetization, What Changed & When and computed trend labels. |
 | [`examples/example_data.json`](examples/example_data.json) | A synthetic sample of the JSON data structure produced by `fetch_data.py`, with fictional values |
 | [`examples/example_admob_report.md`](examples/example_admob_report.md) | A sample AI-generated AdMob monetization report, with IDs and figures fictionalized |
 | [`examples/example_admob_data.json`](examples/example_admob_data.json) | A synthetic sample of the JSON produced by `fetch_admob.py`, with fictional values |
@@ -416,46 +573,100 @@ Follow these steps once. They are fiddly — read all of them before starting.
 3. Choose a role (e.g., "Read only" — this tool only reads).
 4. Accept the invite from that email account.
 
-#### 5. Generate the refresh token
+#### 5. Generate the refresh token (once)
 
 ```bash
 python3 admob_oauth_setup.py --client-json admob_oauth_client.json
+# afterwards you only need:
+python3 admob_oauth_setup.py          # renew at any time, same command
 ```
 
-A browser opens → log in with the invited Google account → accept the consent. The script prints:
+Log in with the invited Google account, accept the read-only scope, and the script:
 
-```
-ADMOB_REFRESH_TOKEN=1//xxxx
-ADMOB_CLIENT_ID=xxxx.apps.googleusercontent.com
-ADMOB_CLIENT_SECRET=xxxx
-```
+1. prints the authorization URL **and** opens it in your normal browser;
+2. verifies the new token with a real AdMob API call;
+3. **writes `ADMOB_REFRESH_TOKEN` (plus `ADMOB_CLIENT_ID`/`ADMOB_CLIENT_SECRET`) into `.env`**
+   itself, keeping a `.env.bak` backup — no copy-paste, no manual editing.
 
-**Add these keys manually to your `.env` file.** The script does not modify `.env` for you — copy the three lines into it yourself (see `.env.example` for the layout).
+Flags that matter:
 
-> **Heads-up:** For unverified (testing-mode) apps, Google may revoke refresh tokens that go unused for ~6 months, or when the test user list changes. If you later hit an `invalid_grant` / 401 error, just re-run this step.
+| Flag | When you need it |
+|---|---|
+| `--no-browser` | Print the URL only and wait — for WSL/SSH/remote sessions where the auto-open is unreliable |
+| `--console` | Fully manual (paste URL, then paste the code back) for headless servers |
+| `--no-write-env` | Just print the token (e.g. you manage `.env` from a secret store) |
+| `--timeout 600` | Longer wait for the browser redirect (default `OAUTH_TIMEOUT=300`, `0` = forever) |
+| `--no-verify` | Skip the post-issue API check |
+
+**Browser launching, and why it used to open a text browser.** The OAuth library calls
+`webbrowser.get(...).open(url)`, so on WSL it picked whatever Python resolved — often `lynx`/`w3m`.
+This script now intercepts that call and only tries *trusted* openers: `$BROWSER` if set, then on
+WSL `cmd.exe /c start` (the real Windows default browser) and PowerShell `Start-Process`, on macOS
+`open`, on Linux `xdg-open`/`gio open`. Text browsers and `wslview` are deliberately never used. If
+none of them succeed, the URL stays on screen and the script keeps listening for the redirect, so
+copying it into any browser works.
+
+> **Why the token seems to die almost every week.** If the OAuth consent screen is still in
+> **Testing** mode, Google expires refresh tokens after **7 days** (and revokes them whenever the
+> test-user list changes). Publish it — *Cloud Console → APIs & Services → OAuth consent screen →
+> Publishing status → Publish app* — and tokens become long-lived. Until then you do not need to
+> touch `.env`: `./weekly_report.sh` detects the rejected token, re-runs this flow, and updates
+> `.env` itself.
 
 ### AdMob Usage
 
 ```bash
 # Quick start: auto-discover apps & ad units, 7-day report + LLM summary
-./run_admob.sh 7 --discover
+./admob_report.sh --days 56
 
 # Fetch only (no LLM)
 python3 fetch_admob.py --days 7 --discover --fetch-only
 
 # LLM report from an existing JSON file
-python3 fetch_admob.py --file data/admob_20260812_*.json
+python3 fetch_admob.py --file data/admob_<timestamp>.json
 
 # Restrict to specific apps
 python3 fetch_admob.py --days 7 --discover --packages com.example.app1,com.example.app2
 
-# Use a local LLM instead of Gemini
+# Use a local LLM instead of the HTTP provider
 python3 fetch_admob.py --days 7 --discover --local
 ```
 
+### Automatic re-authorisation (the weekly-expiry problem)
+
+`./weekly_report.sh` handles an expired token by itself — **no second run, no manual flag**:
+
+```
+Step 1/4 · Checking AdMob credentials
+    ! The AdMob refresh token was rejected (expired or revoked).
+    ! Starting the OAuth flow now: a browser window will open — sign in ...
+      [ you confirm in the browser ]
+    ✓ New token written to .env
+    ✓ AdMob ready
+Step 2/4 · Fetching Play vitals ...
+```
+
+Flow: preflight (`fetch_admob.py --check-auth`, exit 0/3/4) → on **3** the OAuth flow is launched,
+the new token is verified and written into `.env`, and the *same* run continues. Only if that fails
+(cancelled, no account visible, no browser and no paste) does it skip AdMob for that run with a
+warning — the vitals/engagement half still completes.
+
+Related flags:
+
+```bash
+./weekly_report.sh --auth-only            # just renew/verify the AdMob token, then stop
+./weekly_report.sh --no-browser           # print the OAuth URL instead of opening a browser
+./weekly_report.sh --oauth-timeout 600    # wait longer for the browser redirect (default 300)
+./admob_report.sh --reauth                # force a renewal before an AdMob-only run
+```
+
+Non-interactive use (cron, CI, stdin not a TTY): the consent cannot be confirmed, so the run warns
+and skips AdMob instead of hanging. Renew once from a terminal with `--auth-only`.
+
 Notes:
 - The script **auto-discovers** all linked apps and ad units via the API (`--discover`), so you don't need to declare them.
-- Report period is limited to **31 days** per request (API constraint). For longer periods, run in chunks.
+- The AdMob API allows ≤ 31 days per request; longer ranges (e.g. `--days 56`) are fetched in chunks
+  automatically, so multi-week trends are available from AdMob too.
 - Money is reported in USD by default (`--currency` or `ADMOB_CURRENCY` to change). Ratios (CTR, match rate) are 0–1 (1.0 = 100%).
 
 ### AdMob Ad Units Configuration
@@ -484,18 +695,84 @@ Per day, per ad unit: `AD_REQUESTS`, `MATCHED_REQUESTS`, `IMPRESSIONS`, `CLICKS`
 
 ---
 
+## Engagement Data: Installs, Uninstalls, Ratings, Store (Optional)
+
+Fixes the "my stability is perfect, so what is actually happening?" problem: gives the report install,
+uninstall, rating and store-conversion trends instead of only vitals.
+
+### One-time setup (2 minutes)
+
+1. **Play Console** → *Download reports* → *Statistics* → **Copy Cloud Storage URI**. It looks like
+   `gs://pubsite_prod_rev_1234567890123456789`.
+
+   > ⚠️ **The number in that URI is the developer bucket id, and it is usually NOT the same as
+   > `PLAY_DEVELOPER_ACCOUNT_ID`** (the id used by the reporting API). There is no way to derive one
+   > from the other — copy it from the Play Console. All your apps share the one bucket; the package
+   > name is inside each file name.
+2. **Cloud Storage** → that bucket → *Permissions* → *Add principal* → your service account email
+   (`...@....iam.gserviceaccount.com`) → role **Storage Legacy Bucket Reader**.
+3. Add the bucket name to `.env`:
+
+   ```ini
+   PLAY_CONSOLE_BUCKET=pubsite_prod_rev_1234567890123456789
+   ```
+
+There is **no REST endpoint** for these statistics — the Cloud Storage bucket *is* Google's
+programmatic interface for them (confirmed in the
+[official docs](https://support.google.com/googleplay/android-developer/answer/6135870)), which is
+why this is a separate script using the read-only storage scope.
+
+### Usage
+
+```bash
+python3 fetch_play_console.py --days 42                       # from Cloud Storage
+python3 fetch_play_console.py --days 42 --local-dir ~/Downloads/play_reports   # from downloaded CSVs
+```
+
+It writes `data/engagement_<timestamp>.json`, and `generate_report.py` picks it up automatically for
+every app whose period overlaps. The report then gains: install/uninstall trend, net user growth,
+rating trend, store visitors → acquirers conversion, and two honest retention proxies:
+
+- **install-to-active-user ratio** — how fast the daily base is replaced (high = churn-driven);
+- **engagement rate = active users / installed base** — the closest thing to a whole-product
+  retention number without the Play Console UI. A 2% rate means ~98% of devices with the app
+  installed did not open it on a typical day.
+
+### Files read
+
+| File | What it gives |
+|---|---|
+| `stats/installs/installs_<pkg>_<YYYYMM>_overview.csv` | daily installs, uninstalls (device + user), upgrades, install/update/uninstall events, **`Active Device Installs` = installed base** |
+| `stats/ratings/ratings_<pkg>_<YYYYMM>_overview.csv` | daily average rating (0.0 = no ratings that day, treated as missing) and cumulative average rating |
+| `stats/store_performance/store_performance_<pkg>_<YYYYMM>_traffic_source.csv` | store listing visitors/acquirers (fallback: `_country`); rows are summed per day and the conversion rate is recomputed |
+
+The `reviews/` prefix in the same bucket holds full review history as CSV; this tool does not read
+it because the Android Publisher API (used by `--reviews`) already returns the latest reviews.
+
+### Notes
+
+- Exports are **UTF-16 encoded with a BOM** and are **monthly files** that land a few days after
+  month end, so the current month is usually partial. The fetcher prints the exact days it found.
+- Column names have changed over the years (and some files are dimension-partitioned), so the parser
+  normalises headers, drops unrecognised columns, sums dimension rows and recomputes rates.
+- Without this step nothing breaks: the report simply says engagement data is missing and explains
+  that ad-request volume is being used as the session proxy instead.
+
+---
+
 ## Output
 
 All output goes to the `data/` directory.
 
 | File Pattern | Contents |
 |---|---|
-| `data/vitals_YYYYMMDD_HHMMSS.json` | Raw API response data for all apps, structured per metric |
-| `data/vitals_YYYYMMDD_HHMMSS_com_example_app1.md` | AI-generated Markdown report for one app |
-| `data/vitals_YYYYMMDD_HHMMSS_com_example_app2.md` | AI-generated Markdown report for another app |
+| `data/vitals_YYYYMMDD_HHMMSS.json` | Raw Play API data per app: vitals metric sets, anomalies, grouped error issues, release timeline |
+| `data/vitals_YYYYMMDD_HHMMSS_<pkg>.md` | AI-generated report for one app (all attached sources) |
 | `data/reviews_YYYYMMDD_HHMMSS.json` | User reviews data (from `--reviews-only` mode) |
-| `data/admob_YYYYMMDD_HHMMSS.json` | AdMob monetization data per app / ad unit (from `fetch_admob.py`) |
-| `data/admob_YYYYMMDD_HHMMSS_com_example_app1.md` | AI-generated AdMob monetization report for one app |
+| `data/admob_YYYYMMDD_HHMMSS.json` | AdMob monetization data per app / ad unit (`fetch_admob.py`) |
+| `data/admob_YYYYMMDD_HHMMSS_<pkg>.md` | Standalone AdMob report (if you run `fetch_admob.py` with reporting on) |
+| `data/engagement_YYYYMMDD_HHMMSS.json` | Play Console exports: installs, uninstalls, ratings, store listing (`fetch_play_console.py`) |
+| `data/*_<pkg>.prompt.txt` | The exact prompt sent to the LLM (with `--prompt-only`) — useful for debugging a bad report |
 
 ### JSON data structure
 
@@ -539,14 +816,49 @@ All output goes to the `data/` directory.
 
 ### Metrics collected
 
-| Metric | What it measures |
+**Vitals (Play Developer Reporting API).** Rates are user-weighted percentages; `userPerceived*`
+counts only crashes/ANRs/LMKs the user actually saw; the `7d/28d` variants are Google's own rolling
+averages and are the best "stable picture" numbers.
+
+| Metric set | What it measures |
 |---|---|
-| `anrRate` | Application Not Responding rate per 100,000 users |
-| `crashRate` | Crash rate per 100,000 users |
-| `slowStartRate` | Slow start rate (broken down by COLD / WARM start type) |
-| `stuckBackgroundWakelockRate` | Background wakelocks that exceed the allowed time |
+| `anrRate` | ANR rate + `userPerceivedAnrRate` + 7d/28d user-weighted |
+| `crashRate` | Crash rate + `userPerceivedCrashRate` + 7d/28d user-weighted |
+| `slowStartRate` | Slow start rate by COLD/WARM/HOT start type |
+| `lmkRate` | User-perceived low-memory kills |
+| `stuckBackgroundWakelockRate` | Wakelocks held in the background too long |
 | `excessiveWakeupRate` | Excessive wakeups (alarms, etc.) |
-| `errorCounts` | Combined crash + ANR report count by type |
+| `slowRenderingRate` | Jank (games only — skipped automatically elsewhere) |
+| `bitmapMemoryUsage`, `anonRssAndSwapMemoryUsage` | Memory percentiles (P50/P90/P99) |
+| `errorCounts` | Absolute crash/ANR report counts by `reportType` |
+| `anomalies` | Regressions Google's own detectors flagged |
+| `errorIssues` | Grouped crash/ANR clusters: cause, reports, affected users, first/last version, `issueUri` |
+
+Every metric set also returns **`distinctUsers`** — the number of users that metric was normalised
+against. It is the only user-count signal in the Play reporting API, it is rounded to 1–2 significant
+figures, and it is what the report uses as the *active-user proxy* (with that caveat stated).
+
+**AdMob:** `AD_REQUESTS`, `MATCHED_REQUESTS`, `IMPRESSIONS`, `CLICKS`, `ESTIMATED_EARNINGS`,
+`IMPRESSION_CTR`, `IMPRESSION_RPM` (eCPM), `MATCH_RATE`, `SHOW_RATE` — per day, per ad unit.
+
+**Play Console engagement:** daily installs, uninstalls, upgrades, current/total user installs,
+average rating, store-listing visitors, acquirers and conversion rate.
+
+---
+
+### Why installs/retention are not in the vitals API
+
+This is the single biggest limitation of Play's reporting API, and the reason `fetch_play_console.py`
+exists: the API exposes *stability* and a rounded user count, and nothing else. There is no installs,
+uninstalls, ratings, store-listing or retention endpoint. Those live only in:
+
+1. the Play Console UI, and
+2. the **bulk exports** Google publishes to a Cloud Storage bucket (`stats/installs`,
+   `stats/ratings`, `stats/store_performance`).
+
+True 1/7/28-day retention cohorts are not part of the exports either — but with exports + vitals you
+can compute the honest proxies: install trend, uninstall/install ratio, net user growth,
+**install-to-active-user ratio** (a solid turnover/retention proxy) and store conversion trend.
 
 ---
 
@@ -556,23 +868,39 @@ All output goes to the `data/` directory.
 
 ```
 .
-├── fetch_data.py         # API fetcher: vitals + reviews, saves JSON
-├── generate_report.py    # LLM reporter: reads JSON, generates .md per app
-├── fetch_admob.py        # Standalone AdMob fetcher + LLM reporter (OAuth-based)
+├── analysis.py           # Trend engine: series parsing, stats, labels, facts builders (no I/O, no LLM)
+├── llm.py                # LLM layer: provider selection (Gemini/DeepSeek/OpenAI-compatible/local), timeouts, retries, pacing
+├── fetch_data.py         # Play fetcher: vitals, anomalies, error issues, releases, reviews → JSON
+├── fetch_admob.py        # AdMob fetcher + optional standalone monetization report (user OAuth)
+├── fetch_play_console.py # Play Console bulk exports: installs, uninstalls, ratings, store → JSON
+├── generate_report.py    # Multi-source LLM reporter: one .md per app
 ├── admob_oauth_setup.py  # One-time helper to generate an AdMob refresh token
 ├── admob_ad_units.example.json  # Template for declaring ad units per app
-├── run_reports.sh        # Bash orchestrator: fetch + report (vitals/reviews)
-├── run_admob.sh          # Bash wrapper for AdMob monitoring
-├── weekly_report.sh      # Convenience: 7-day report shortcut
+├── weekly_report.sh      # ONE command: AdMob auth + all sources + all reports (run weekly)
+├── vitals_report.sh      # component: Play vitals + engagement only
+├── admob_report.sh       # component: AdMob only, self-healing auth
+├── run_reports.sh        # deprecated alias -> vitals_report.sh
+├── run_admob.sh          # deprecated alias -> admob_report.sh
 ├── examples/             # Sanitized sample outputs (reports + JSON structures)
 ├── .env                  # Your credentials and configuration (gitignored)
 ├── .env.example          # Template for .env
-├── service_account.json  # Google service account key for vitals/reviews (gitignored)
+├── service_account.json  # Google service account key (gitignored)
 ├── admob_oauth_client.json  # OAuth client JSON for AdMob (gitignored, optional)
 ├── requirements.txt      # Python dependencies
 ├── data/                 # All output files (gitignored)
 └── README.md             # This file
 ```
+
+### Adding a New Data Source
+
+Because all analysis happens on `{date: value}` series, a new source only has to:
+
+1. write `data/<source>_<timestamp>.json` with `{"period": {...}, "apps": {"<pkg>": {...}}}`,
+2. expose a `build_facts(app_data, ...)` function in `analysis.py` that returns
+   `(facts, notes, tables)` — one-line facts, data-quality caveats, and ready markdown tables,
+3. add the file pattern to the discovery helpers in `generate_report.py` so it is auto-attached.
+
+Nothing else changes: the trend engine, the prompt contract and the output sections stay the same.
 
 ### Planned Refactoring for New Data Sources
 
@@ -620,23 +948,71 @@ The API has a processing delay (typically 3–5 days). The script handles this a
 Adjusting end_date to freshness: 2026-05-07
 ```
 
-### `AttributeError: 'Resource' object has no attribute '...'`
+### `AttributeError: 'Resource' object has no attribute '...'` (e.g. memory metric sets)
 
-Some metrics may not be available in your version of the API client library. The script only queries the metrics that are present. If a specific metric is missing from your API version, consider updating the client:
+`google-api-python-client` ships a **cached** API description that lags behind the live API, so brand
+new metric sets (memory usage) are unknown to it. Either update the library, or let the tool fetch the
+live description:
 
 ```bash
 pip install --upgrade google-api-python-client
+python3 fetch_data.py --refresh-discovery --days 28
 ```
+
+Unknown-but-optional metric sets are skipped with a log line instead of aborting the run;
+`--fast` skips all optional sets deliberately.
+
+### A report only says "everything is 0%"
+
+That is what the data said, but it is no longer the *whole* report: with the current version you get
+Engagement & Growth, Monetization and What Changed & When in the same document, and stability is
+collapsed to a single line. If engagement sections are empty too:
+
+- too short a window — use `--days 28` or more (7 days is `insufficient data` by design);
+- no AdMob and no Play Console data attached — run `fetch_admob.py` and/or
+  `fetch_play_console.py` (see [Engagement Data](#engagement-data-installs-uninstalls-ratings-store-optional));
+- check `data/*_<pkg>.prompt.txt` (via `--prompt-only`) to see exactly what facts were available.
+
+### The run appears to hang / the terminal freezes
+
+Fixed in the current version: LLM calls now have a per-request timeout, bounded retries with
+exponential backoff and a pause between calls. Tune them in `.env`:
+
+```ini
+LLM_TIMEOUT=120
+LLM_MAX_RETRIES=3
+LLM_RETRY_DELAY=5
+LLM_CALL_DELAY=2
+```
+
+If you are on an old checkout and a call stalls, `Ctrl-C` is safe: data files are written before the
+LLM step, and `python3 generate_report.py --only <pkg>` regenerates just the missing report.
+
+### `429` / rate-limit errors from Gemini
+
+Lower the pressure: `LLM_CALL_DELAY=10 python3 generate_report.py --only <pkg>`, or use a local model
+with `--local`. Reports are written per app, so partial progress is never lost.
 
 ### No data returned for an app
 
 - Make sure the service account has been granted access in the **Play Console** (see [step 2](#2-grant-play-console-access)).
 - Verify the package name is correct.
-- The app must have some user traffic — apps with no users will have no data.
+- The app must have some user traffic — apps with no users will have no data, and several metric sets
+  (slow start, wakelocks, memory) simply return no rows below a traffic threshold. The report states
+  which ones were missing.
+- The Play reporting API lags a few days; the freshness retry handles that automatically.
 
 ### `GEMINI_API_KEY not found`
 
 Set `GEMINI_API_KEY` in your `.env` file. See [section 3.2](#where-to-get-a-gemini-api-key).
+
+### Play Console engagement data is empty
+
+- The bucket name must be the Play Console one (`pubsite_prod_rev_...`), not a bucket you created.
+- The service account needs **Storage Legacy Bucket Reader** on that bucket (Cloud Storage →
+  Permissions), separate from Play Console app permissions.
+- Exports are monthly and lag a few days; a fresh project may have no files yet. Use
+  `--local-dir` with manually downloaded CSVs to verify the parser works.
 
 ---
 

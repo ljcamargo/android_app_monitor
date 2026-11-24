@@ -3,6 +3,5 @@ google-auth
 google-auth-httplib2
 google-auth-oauthlib
 python-dotenv
-pandas
-tabulate
 google-generativeai
+google-cloud-storage   # optional: fetch_play_console.py (engagement data via Cloud Storage)
