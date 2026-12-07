@@ -598,13 +598,22 @@ Flags that matter:
 | `--timeout 600` | Longer wait for the browser redirect (default `OAUTH_TIMEOUT=300`, `0` = forever) |
 | `--no-verify` | Skip the post-issue API check |
 
-**Browser launching, and why it used to open a text browser.** The OAuth library calls
+**Browser launching, and why the URL used to arrive broken.** The OAuth library calls
 `webbrowser.get(...).open(url)`, so on WSL it picked whatever Python resolved — often `lynx`/`w3m`.
-This script now intercepts that call and only tries *trusted* openers: `$BROWSER` if set, then on
-WSL `cmd.exe /c start` (the real Windows default browser) and PowerShell `Start-Process`, on macOS
-`open`, on Linux `xdg-open`/`gio open`. Text browsers and `wslview` are deliberately never used. If
-none of them succeed, the URL stays on screen and the script keeps listening for the redirect, so
-copying it into any browser works.
+This script intercepts that call and only tries *trusted* openers, in order: `$BROWSER` if set; on
+WSL PowerShell `Start-Process` then `wslview`; on macOS `open`; on Linux `xdg-open`/`gio open`.
+
+Two traps are avoided on purpose:
+
+- **text browsers** (`sensible-browser`, `www-browser`, `lynx`, `w3m`) — they look "opened" but are
+  unusable for consent;
+- **`cmd.exe /c start "" <url>`** — `cmd.exe` treats `&` as a command separator, so it silently
+  truncates the OAuth URL at the first `&` (the browser then complains
+  *"Missing required parameter: redirect_uri"*). PowerShell keeps the URL intact, so it is used
+  instead.
+
+If no opener succeeds, the URL stays on screen and the script keeps listening for the redirect: copy
+the whole line into any browser and the flow continues by itself.
 
 > **Why the token seems to die almost every week.** If the OAuth consent screen is still in
 > **Testing** mode, Google expires refresh tokens after **7 days** (and revokes them whenever the

@@ -79,8 +79,8 @@ def has_gui():
     if os.getenv("BROWSER"):
         return True
     if _is_wsl():
-        # cmd.exe hands the URL to the real Windows default browser.
-        return bool(shutil.which("cmd.exe") or shutil.which("powershell.exe"))
+        # A Windows-side opener means a real GUI browser is reachable.
+        return bool(shutil.which("powershell.exe") or shutil.which("wslview"))
     if sys.platform == "darwin":
         return True
     return bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
@@ -89,18 +89,28 @@ def has_gui():
 def browser_commands(url):
     """Ordered list of *trusted* opener commands for this platform.
 
-    Deliberately excludes text-mode fallbacks (sensible-browser, www-browser,
-    lynx, w3m) and `wslview`: on many WSL setups those resolve to a minimal
-    terminal browser, which is exactly the behaviour we want to avoid. The URL is
-    always printed as well, so a failed auto-open is never a dead end.
+    Two classes of opener are deliberately excluded:
+
+    * text browsers (`sensible-browser`, `www-browser`, `lynx`, `w3m`) — Python's
+      `webbrowser` picks these on WSL, which is not what anyone wants;
+    * `cmd.exe /c start "" <url>` — cmd.exe treats `&` as a command separator and
+      silently truncates an OAuth URL at the first `&` (249 chars become 60), so
+      Google answers "Missing required parameter: redirect_uri". Verified, hence
+      PowerShell (which keeps the URL intact) is used instead.
+
+    The URL is always printed too, so a failed auto-open is never a dead end.
     """
     commands = []
     explicit = os.getenv("BROWSER")
-    if explicit:  # respect the user's choice first
+    if explicit:  # respect the user's own choice first
         commands.append(explicit.split())
     if _is_wsl():
-        commands.append(["cmd.exe", "/c", "start", "", url])  # Windows default browser
-        commands.append(["powershell.exe", "-NoProfile", "-Command", f"Start-Process '{url}'"])
+        # PowerShell returns immediately (no -Wait) and hands the URL to the
+        # Windows default browser; single quotes keep & and % literal.
+        quoted = url.replace("'", "''")
+        commands.append(["powershell.exe", "-NoProfile", "-Command",
+                         f"Start-Process '{quoted}'"])
+        commands.append(["wslview", url])          # wslu: also opens the Windows default
     elif sys.platform == "darwin":
         commands.append(["open", url])
     else:
@@ -118,6 +128,7 @@ def open_browser(url, enabled=True):
             result = subprocess.run(command, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, timeout=20)
             if result.returncode == 0:
+                log(f"  (opened with {os.path.basename(command[0])})")
                 return True
         except (FileNotFoundError, subprocess.SubprocessError, OSError):
             continue
@@ -340,6 +351,7 @@ def main():
                 log()
                 log("  (could not launch a browser automatically — that is fine, the URL above")
                 log("   works: paste it into Firefox/Chrome/Edge, then come back here.)")
+                log("   Copy the WHOLE line (it is long and contains '&' separators).")
     except Exception as exc:  # noqa: BLE001 - cancellation, timeout, port issues, ...
         text = str(exc)
         log(f"\nERROR: authorization failed: {text[:400]}")
@@ -348,6 +360,8 @@ def main():
             log("Hints:")
             log("  * make sure the browser reaches http://localhost (on WSL, keep "
                 "localhostForwarding enabled)")
+            log("  * if the browser said \"Missing required parameter: redirect_uri\", it was")
+            log("    opened with a truncated URL — copy the FULL URL printed above instead")
             log("  * or use the manual flow:  python3 admob_oauth_setup.py --console")
         else:
             log("Try the manual flow:  python3 admob_oauth_setup.py --console")
